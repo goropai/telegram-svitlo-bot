@@ -89,6 +89,28 @@ def caption_date(text, msg_date):
     return d
 
 
+WEEKDAYS_ACC = ["понеділок", "вівторок", "середу", "четвер", "п'ятницю", "суботу", "неділю"]
+
+
+def day_label(day):
+    """'на сьогодні 19.12', 'на завтра 20.12', 'на післязавтра 21.12', 'на п'ятницю 25.12', 'на наступний тиждень 29.12'."""
+    today = date.today()
+    diff = (day - today).days
+    if diff == 0:
+        when = "на сьогодні"
+    elif diff == 1:
+        when = "на завтра"
+    elif diff == 2:
+        when = "на післязавтра"
+    elif diff < 0:
+        when = "за"
+    elif day >= today - timedelta(days=today.weekday()) + timedelta(days=7):
+        when = "на наступний тиждень"
+    else:
+        when = f"на {WEEKDAYS_ACC[day.weekday()]}"
+    return f"{when} {day:%d.%m}"
+
+
 def merged_outages():
     """Усі відключення як [(start_dt, end_dt)], з'єднані через північ."""
     out = []
@@ -110,7 +132,7 @@ def schedules_text():
         if key < today:
             continue
         lines = "\n".join(f"• {fmt(a)} – {fmt(b) if b < 1440 else '24:00'}" for a, b in ivs) or "відключень немає"
-        parts.append(f"📅 {date.fromisoformat(key):%d.%m}:\n{lines}")
+        parts.append(f"📅 Графік {day_label(date.fromisoformat(key))} (черга {state['subqueue']}):\n{lines}")
     return "\n\n".join(parts) or "Графіків поки немає."
 
 
@@ -142,7 +164,7 @@ async def handle_post(msg, announce="new"):
     log.info("графік на %s: %s", key, [(fmt(a), fmt(b)) for a, b in ivs])
     if announce == "new" or (announce == "edit" and changed):
         lines = "\n".join(f"• {fmt(a)} – {fmt(b) if b < 1440 else '24:00'}" for a, b in ivs) or "відключень немає"
-        await notify(f"📅 Графік на {day:%d.%m} (черга {state["subqueue"]}):\n{lines}")
+        await notify(f"📅 Графік {day_label(day)} (черга {state['subqueue']}):\n{lines}")
 
 
 bot = TelegramClient("bot_session", API_ID, API_HASH)
