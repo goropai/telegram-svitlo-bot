@@ -16,6 +16,7 @@ from pathlib import Path
 
 from telethon import TelegramClient, events, functions, types
 
+from ocr_date import image_date
 from parser import fmt, parse_outages
 
 log = logging.getLogger("svitlo")
@@ -142,12 +143,17 @@ async def handle_post(msg, announce="new"):
     if not msg.photo or not CAPTION_RE.search(text):
         return
     day = caption_date(text, msg.date)
+    data = await msg.download_media(bytes)
+    if not day:  # у підписі дати немає - шукаємо в заголовку картинки
+        try:
+            day = await asyncio.to_thread(image_date, data)
+        except Exception:
+            log.exception("OCR дати не вдався (msg %s)", msg.id)
     if not day:
         log.warning("не розібрав дату в підписі: %r", text)
         if announce:
             await notify(f"⚠️ Бачу пост із графіком, але не зміг визначити дату: {text[:80]!r}")
         return
-    data = await msg.download_media(bytes)
     try:
         ivs = parse_outages(data, *queue_sub())
     except Exception:
