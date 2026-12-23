@@ -18,6 +18,7 @@ from telethon import TelegramClient, events, functions, types
 
 from ocr_date import image_date
 from parser import fmt, parse_outages
+from plug import PowerTracker, mac_of, probe
 
 log = logging.getLogger("svitlo")
 
@@ -41,6 +42,9 @@ OWNER_ID = int(os.environ["OWNER_ID"]) if os.environ.get("OWNER_ID") else None  
 DEFAULT_SUBQUEUE = os.environ.get("SUBQUEUE", "6-2")
 WARN_BEFORE_OFF = int(os.environ.get("WARN_BEFORE_OFF_MIN", "10"))
 WARN_BEFORE_ON = int(os.environ.get("WARN_BEFORE_ON_MIN", "0"))
+PLUG_IP = os.environ.get("PLUG_IP", "")  # розумна розетка; порожньо - працюємо лише за графіком
+ROUTER_IP = os.environ.get("ROUTER_IP") or PLUG_IP.rpartition(".")[0] + ".1"
+PLUG_POLL_SEC = 15
 CAPTION_RE = re.compile(r"графік\w*\s+відключен", re.I)
 STATE = Path(os.environ.get("STATE_FILE", "state.json"))
 
@@ -50,7 +54,9 @@ MONTHS = {
 }
 
 # state: {"subscribers": [chat_id, ...], "subqueue": "6-2", "channel": "@name", "schedules": {"2026-12-16": [[510, 660], ...]}, "sent": [keys]}
-state = {"subscribers": [], "subqueue": DEFAULT_SUBQUEUE, "channel": DEFAULT_CHANNEL, "schedules": {}, "sent": []}
+state = {"subscribers": [], "subqueue": DEFAULT_SUBQUEUE, "channel": DEFAULT_CHANNEL, "schedules": {}, "sent": [],
+         "power": None, "power_since": None, "home_mac": None, "pending": []}
+tracker = PowerTracker()
 
 
 def queue_sub():
@@ -218,7 +224,76 @@ async def scheduler():
             await check_events()
         except Exception:
             log.exception("збій у планувальнику")
+        try:
+            await flush_pending()
+        except Exception:
+            log.exception("збій надсилання подій розетки")
         await asyncio.sleep(15)
+
+
+def outage_at(t, early=timedelta(0)):
+    """Відключення за графіком, на яке припадає момент t (early - допуск на ранній початок)."""
+    return next(((s, e) for s, e in merged_outages() if s - early <= t < e), None)
+
+
+def duration_text(delta):
+    h, m = divmod(max(1, round(delta.total_seconds() / 60)), 60)
+    return " ".join(filter(None, [h and f"{h} год", m and f"{m} хв"]))
+
+
+def power_text(kind, when, exact, off_since):
+    if kind == "off":
+        planned = outage_at(when, early=timedelta(minutes=30))
+        if planned:
+            note = f"За графіком - до {planned[1]:%H:%M}."
+        elif when.date().isoformat() in state["schedules"]:
+            note = "Це поза графіком."
+        else:
+            note = "Графіка на цей день немає."
+        return f"🔌 Світло зникло о {when:%H:%M}. {note}"
+    if not exact:  # бот не бачив самого моменту
+        return f"✅ Світло вже є (станом на {when:%H:%M})."
+    text = f"✅ Світло з'явилося о {when:%H:%M} (не було {duration_text(when - off_since)})."
+    planned = outage_at(when)
+    if planned and planned[1] - when > timedelta(minutes=5):
+        text += f" За графіком відключення - до {planned[1]:%H:%M}."
+    return text
+
+
+async def plug_monitor():
+    """Опитує розетку. Повідомлення кладе в чергу, щоб вони не губились, якщо інтернету тимчасово немає."""
+    if state["power"] is not None:
+        tracker.power, tracker.since = state["power"], datetime.fromisoformat(state["power_since"])
+    prev = "?"
+    while True:
+        try:
+            raw = await asyncio.to_thread(probe, PLUG_IP, ROUTER_IP, state["home_mac"])
+            if raw != prev:
+                log.info("розетка %s: %s", PLUG_IP, {True: "на зв'язку", False: "не відповідає"}.get(raw, "невідомо"))
+                if raw:  # запам'ятовуємо домашній роутер
+                    state["home_mac"] = await asyncio.to_thread(mac_of, ROUTER_IP) or state["home_mac"]
+                    save_state()
+                prev = raw
+            before = tracker.power
+            event = tracker.update(raw, datetime.now())
+            if event:
+                state["pending"] = (state["pending"] + [power_text(*event)])[-20:]
+            if tracker.power != before:
+                state["power"], state["power_since"] = tracker.power, tracker.since.isoformat()
+                save_state()
+        except Exception:
+            log.exception("збій опитування розетки")
+        await asyncio.sleep(PLUG_POLL_SEC)
+
+
+async def flush_pending():
+    while state["pending"]:
+        text = state["pending"][0]
+        if not await notify(text):
+            return
+        log.info("подія розетки надіслана: %s", text)
+        state["pending"].remove(text)
+        save_state()
 
 
 async def check_events():
@@ -238,6 +313,10 @@ async def check_events():
             # попередження про відключення вже безглузде, якщо воно почалось; про включення - ще корисне
             if late > LATE_TOLERANCE or (kind == "off" and now >= deadline):
                 log.info("%s: пропущено як застаріле (запізнення %s)", key, late)
+                state["sent"].append(key)
+            elif kind == "on" and tracker.current(now) is True:
+                # світло є: або не вимикали, або про фактичне включення вже повідомлено
+                log.info("%s: пропущено, світло фактично є", key)
                 state["sent"].append(key)
             else:
                 if late > timedelta(minutes=2):
@@ -390,10 +469,17 @@ async def main():
             return
         now = datetime.now()
         nxt = [(s, e) for s, e in merged_outages() if e > now]
+        power = tracker.current(now)
+        head = ""
+        if power is not None:
+            head = f"{'✅ Світло є' if power else '🔌 Світла немає'} (з {tracker.since:%d.%m %H:%M}, за розеткою)\n\n"
+        elif PLUG_IP:
+            head = "❔ Фактичний стан невідомий: немає зв'язку з розеткою\n\n"
         if not nxt:
-            return await ev.reply("Немає відомих майбутніх відключень.\n\n" + schedules_text())
+            return await ev.reply(head + "Немає відомих майбутніх відключень.\n\n" + schedules_text())
         s, e = nxt[0]
-        await ev.reply(("Зараз немає світла" if s <= now else "Найближче відключення")
+        now_label = "Зараз немає світла" if power is None else "Зараз за графіком відключення"
+        await ev.reply(head + (now_label if s <= now else "Найближче відключення")
                        + f": {s:%d.%m %H:%M} – {e:%H:%M}\n\n" + schedules_text())
 
     @bot.on(events.NewMessage(pattern=r"/queue(\s|$)"))
@@ -435,7 +521,10 @@ async def main():
     await notify(f"🔄 Бот запущено (черга {state['subqueue']}).\n\n" + schedules_text())
 
     log.info("працюю, черга %s, канал %s", state["subqueue"], state["channel"])
-    await asyncio.gather(scheduler(), user.run_until_disconnected())
+    tasks = [scheduler(), user.run_until_disconnected()]
+    if PLUG_IP:
+        tasks.append(plug_monitor())
+    await asyncio.gather(*tasks)
 
 
 if __name__ == "__main__":
