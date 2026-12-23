@@ -43,9 +43,16 @@ def mac_of(ip):
     return m.group().decode() if m else None
 
 
-def probe(plug_ip, router_ip, home_mac):
+def is_plug(ip, plug_mac):
+    """Чи відповідає за цією адресою саме розетка, а не інший пристрій, якому роутер віддав її IP."""
+    if not (ping(ip) or tcp_open(ip)):
+        return False
+    return not plug_mac or mac_of(ip) in (plug_mac, None)
+
+
+def probe(plug_ip, router_ip, home_mac, plug_mac=None):
     """True - світло є, False - немає, None - невідомо (немає мережі або ноутбук не вдома)."""
-    if ping(plug_ip) or tcp_open(plug_ip):
+    if is_plug(plug_ip, plug_mac):
         return True
     if not ping(router_ip):
         return None
@@ -61,6 +68,10 @@ class PowerTracker:
         self.power, self.since = power, since
         self.last_seen = None  # час останньої визначеної перевірки
         self._fails, self._fail_since = 0, None
+
+    def about_to_go_off(self):
+        """Чи наступна невдала перевірка зафіксує відключення."""
+        return self.power is True and self._fails >= OFF_CHECKS - 1
 
     def update(self, raw, now):
         """Повертає None або ("off"|"on", час події, чи час точний, час початку відключення)."""
@@ -99,19 +110,29 @@ async def find_plugs():
         prefix = s.getsockname()[0].rpartition(".")[0]
 
     async def check(ip):
-        try:
-            _, w = await asyncio.wait_for(asyncio.open_connection(ip, TUYA_PORT), 3)
-            w.close()
-            return ip
-        except (OSError, asyncio.TimeoutError):
-            return None
+        for _ in range(3):  # розетка в режимі економії Wi-Fi може не відповісти з першого разу
+            try:
+                _, w = await asyncio.wait_for(asyncio.open_connection(ip, TUYA_PORT), 6)
+                w.close()
+                return ip
+            except (OSError, asyncio.TimeoutError):
+                await asyncio.sleep(0.5)
+        return None
 
-    print(f"Шукаю пристрої Tuya у {prefix}.0/24 ...")
     found = await asyncio.gather(*(check(f"{prefix}.{i}") for i in range(1, 255)))
     return [ip for ip in found if ip]
 
 
+async def find_by_mac(plug_mac):
+    """Нова IP-адреса розетки або None, якщо в мережі її немає."""
+    for ip in await find_plugs():
+        if await asyncio.to_thread(mac_of, ip) == plug_mac:
+            return ip
+    return None
+
+
 if __name__ == "__main__":
+    print("Шукаю пристрої Tuya у локальній мережі ...")
     ips = asyncio.run(find_plugs())
     for addr in ips:
         print(f"PLUG_IP={addr}   (MAC {mac_of(addr)})")

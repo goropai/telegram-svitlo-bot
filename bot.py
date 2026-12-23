@@ -18,7 +18,7 @@ from telethon import TelegramClient, events, functions, types
 
 from ocr_date import image_date
 from parser import fmt, parse_outages
-from plug import PowerTracker, mac_of, probe
+from plug import PowerTracker, find_by_mac, mac_of, probe, tcp_open
 
 log = logging.getLogger("svitlo")
 
@@ -45,6 +45,7 @@ WARN_BEFORE_ON = int(os.environ.get("WARN_BEFORE_ON_MIN", "0"))
 PLUG_IP = os.environ.get("PLUG_IP", "")  # розумна розетка; порожньо - працюємо лише за графіком
 ROUTER_IP = os.environ.get("ROUTER_IP") or PLUG_IP.rpartition(".")[0] + ".1"
 PLUG_POLL_SEC = 15
+PLUG_SEARCH_SEC = 60  # як часто шукати розетку за новою адресою, поки світла немає
 CAPTION_RE = re.compile(r"графік\w*\s+відключен", re.I)
 STATE = Path(os.environ.get("STATE_FILE", "state.json"))
 
@@ -55,7 +56,8 @@ MONTHS = {
 
 # state: {"subscribers": [chat_id, ...], "subqueue": "6-2", "channel": "@name", "schedules": {"2026-12-16": [[510, 660], ...]}, "sent": [keys]}
 state = {"subscribers": [], "subqueue": DEFAULT_SUBQUEUE, "channel": DEFAULT_CHANNEL, "schedules": {}, "sent": [],
-         "power": None, "power_since": None, "home_mac": None, "pending": []}
+         "power": None, "power_since": None, "home_mac": None,
+         "plug_env": None, "plug_ip": None, "plug_mac": None, "pending": []}
 tracker = PowerTracker()
 
 
@@ -264,14 +266,31 @@ async def plug_monitor():
     """Опитує розетку. Повідомлення кладе в чергу, щоб вони не губились, якщо інтернету тимчасово немає."""
     if state["power"] is not None:
         tracker.power, tracker.since = state["power"], datetime.fromisoformat(state["power_since"])
+    if state["plug_env"] != PLUG_IP:  # PLUG_IP у .env - початкова адреса; далі бот оновлює її сам
+        state.update(plug_env=PLUG_IP, plug_ip=PLUG_IP, plug_mac=None)
+        save_state()
     prev = "?"
+    searched = None
     while True:
         try:
-            raw = await asyncio.to_thread(probe, PLUG_IP, ROUTER_IP, state["home_mac"])
+            raw = await asyncio.to_thread(probe, state["plug_ip"], ROUTER_IP, state["home_mac"], state["plug_mac"])
+            if raw is False and state["plug_mac"] and (tracker.about_to_go_off() or (
+                    not tracker.power
+                    and (not searched or datetime.now() - searched >= timedelta(seconds=PLUG_SEARCH_SEC)))):
+                # можливо, світло є, а роутер просто видав розетці іншу адресу
+                new_ip = await find_by_mac(state["plug_mac"])
+                searched = datetime.now()
+                if new_ip:
+                    log.info("розетка змінила адресу: %s -> %s", state["plug_ip"], new_ip)
+                    state["plug_ip"] = new_ip
+                    save_state()
+                    raw = True
             if raw != prev:
-                log.info("розетка %s: %s", PLUG_IP, {True: "на зв'язку", False: "не відповідає"}.get(raw, "невідомо"))
+                log.info("розетка %s: %s", state["plug_ip"], {True: "на зв'язку", False: "не відповідає"}.get(raw, "невідомо"))
                 if raw:  # запам'ятовуємо домашній роутер
                     state["home_mac"] = await asyncio.to_thread(mac_of, ROUTER_IP) or state["home_mac"]
+                    if not state["plug_mac"] and await asyncio.to_thread(tcp_open, state["plug_ip"]):
+                        state["plug_mac"] = await asyncio.to_thread(mac_of, state["plug_ip"])
                     save_state()
                 prev = raw
             before = tracker.power
